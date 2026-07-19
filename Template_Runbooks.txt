@@ -1,0 +1,77 @@
+Build Script (Build-GoldenImage.ps1)
+Runs every 3rd Saturday at 1AM. Creates a new golden image by:
+
+Checks it's the 3rd Saturday — exits if not
+Connects to Azure using managed identity
+Deletes any existing AIB template from rg-avd
+Cleans up any orphaned storage accounts in rg-aib-staging left by previous failed builds
+Gets the managed identity uami-imagebuilder-wus needed by AIB
+Finds the latest existing image version in the gallery to use as the source
+Builds an ARM template defining the AIB job — VM size, disk size, staging RG, source image, customizations and distribution target
+Writes the ARM template to a temp JSON file and deploys it to rg-avd
+Triggers the AIB build which:
+    Spins up a temporary build VM in rg-aib-staging
+    Runs winget source update, pins Adobe, upgrades all other apps
+    Runs Windows Update (up to 40 updates)
+    Restarts the VM
+    Captures and replicates the image to westus and centralus
+    Deletes all staging resources automatically
+Polls every 60 seconds until the build completes or times out at 160 minutes
+On success — tags the new image version buildStatus=ready and buildDate=today
+On failure — throws an error so Azure Automation marks the job as failed
+
+
+Test Script (Test-GoldenImage.ps1)
+Runs every 3rd Saturday evening. Validates the new image by:
+
+Checks it's the 3rd Saturday — exits if not
+Connects to Azure using managed identity
+Finds the image version tagged buildStatus=ready and buildDate=today
+Retrieves local admin credentials from Key Vault
+Creates a temporary VNet and subnet in rg-aib-staging
+Checks for and removes any leftover test VM from a previous failed run
+Creates a NIC in the temp VNet
+Deploys a test VM from the new image into rg-aib-staging using a temp ARM template file to avoid credential serialisation issues
+Waits for the VM to reach running state
+Runs validation checks via RunCommand:
+    FSLogix service running
+    FSLogix share reachability (skipped — path empty)
+    AVD agent (skipped — installed by rotation script not image)
+    No FSLogix errors in event log
+Cleanup always runs regardless of pass or fail:
+    Deletes the test VM
+    Deletes the NIC
+    Deletes the temporary VNet
+On pass — tags image buildStatus=validated
+On fail — tags image buildStatus=failed-validation to block rotation
+
+
+Rotation Script (Rebuild-AVDHostPool.ps1)
+Runs every 3rd Sunday. Replaces all session hosts with the new image by:
+Checks it's the 3rd Sunday — exits if not
+Connects to Azure using managed identity
+Retrieves domain join and local admin credentials from Key Vault
+Gets the VNet and subnet for the host pool
+Finds the latest image version in the gallery
+Checks image is tagged buildStatus=validated — aborts if not
+Calculates the next VM number based on existing hosts
+Builds an ARM template for deploying new session host VMs
+Generates an AVD registration token (refreshes if less than 90 minutes remain)
+For each session host — respecting $MinAvailableHosts and $MaxConcurrent:
+    Drains the host (no new sessions)
+    Checks for active sessions — defers to second pass if any
+    Removes it from the AVD host pool
+    Deletes the AD computer object via RunCommand on the DC
+    Deletes the old VM, NIC and disk
+    Creates a new NIC
+    Deploys a new VM from the validated image
+    Waits for provisioning to complete
+    Domain joins the VM
+    Waits for post-domain-join reboot
+    Installs the AVD agent with a registration token
+Validates the host is Available in AVD with a recent heartbeat
+Checks FSLogix service is healthy
+
+
+Second pass handles any hosts that had active sessions first time round
+Summary reports all failed hosts and throws if any failed
